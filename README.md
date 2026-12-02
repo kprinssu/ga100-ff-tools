@@ -149,7 +149,7 @@ python3 $C/arm/open_wdata_plm.py --bdf $BDF --read-only
 Only one SENSE_CTRL per window: `RESENSE_DISABLE` reads 1 afterwards. The
 re-sense re-latches SBFE to its fused value, which is why `--clear-sbfe` comes
 after it and not before. Re-check `EN_PROGRAM`=1 and `DIS_PROGRAM`=0 before the
-first write (`ffcard.py check` does; `ff_burn.py` checks EFP but not DIS_PROGRAM).
+first write (`ffcard.py check` does; `ff_burn.py` checks both too).
 
 ### 5. Window check
 
@@ -192,7 +192,7 @@ done
 
 Before typing BURN, compare the printed `target:` line with the plan. Anything
 other than BURN aborts without writing. `ff_burn.py` checks IDLE, CRC 0x55,
-DSOV=0, SBFE=0, EFP=1, both PLMs open, DEBUGCTRL.RWL=0 and a blank target row,
+DSOV=0, SBFE=0, EFP=1, DIS_PROGRAM=0, both PLMs open, DEBUGCTRL.RWL=0 and a blank target row,
 then writes, reads back and verifies.
 
 Stop rules:

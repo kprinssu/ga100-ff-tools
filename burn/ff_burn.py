@@ -10,7 +10,7 @@ Protocol (main array, DEBUGCTRL.RWL=0; RWL=1 is the separate RIR macro):
   -> poll IDLE -> CMD_READ row -> verify.
 
 Guards (all must pass before any write):
-  FUSECTRL IDLE, CRC=0x55, DSOV=0, SBFE=0, EFP=1,
+  FUSECTRL IDLE, CRC=0x55, DSOV=0, SBFE=0, EFP=1, DIS_PROGRAM=0,
   FUSEWDATA_PLM=0xFFFFFFFF, FUSECTRL_PLM=0xFFFFFFFF, DEBUGCTRL.RWL=0,
   target row reads blank (0x00000000). Aborts on any failure; NO retry.
 
@@ -36,6 +36,7 @@ DEBUGCTRL = 0x00820060
 RWL_BIT = 1 << 1
 CRC_STATUS = 0x00820070
 EFP = 0x00820078
+DFP = 0x0082007C  # DIS_PROGRAM: must read 0 to program
 DSOV = 0x00820084
 FUSEWDATA_PLM = 0x008200F4
 FUSECTRL_PLM = 0x008200F8
@@ -100,6 +101,8 @@ def check_prereqs(bar, row):
     checks.append(("SBFE=0", sbfe == 0, "0x%X" % sbfe))
     efp = bar.rd(EFP)
     checks.append(("EFP=1", efp == 1, "0x%X" % efp))
+    dfp = bar.rd(DFP)
+    checks.append(("DIS_PROGRAM=0", dfp == 0, "0x%X" % dfp))
     wplm = bar.rd(FUSEWDATA_PLM)
     checks.append(("FUSEWDATA_PLM open", wplm == 0xFFFFFFFF, "0x%08X" % wplm))
     cplm = bar.rd(FUSECTRL_PLM)

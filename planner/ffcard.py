@@ -61,7 +61,7 @@ SHADOWED = ["OPT_GPC_DISABLE", "OPT_FBP_DISABLE", "OPT_FBPA_DISABLE", "OPT_FBIO_
            ["OPT_TPC_DISABLE_GPC%d" % i for i in range(8)]
 PLAN_ORDER = ["0_noop", "sm_hbm", "pcie", "nvlink"]
 # Window gate (ff_dump.py "gate"): name -> (mask, wanted value). The armed state;
-# ff_burn.py re-checks most of these, but not DIS_PROGRAM or EN_SW_OVERRIDE.
+# ff_burn.py re-checks all of these except EN_SW_OVERRIDE.
 GATE_ARMED = {"DSOV": (0xFFFFFFFF, 0), "EN_SW_OVERRIDE": (0xFFFFFFFF, 1),
               "EN_PROGRAM": (0xFFFFFFFF, 1), "DIS_PROGRAM": (0xFFFFFFFF, 0),
               "SBFE": (0xFFFFFFFF, 0), "FUSEWDATA_PLM": (0xFFFFFFFF, 0xFFFFFFFF),
