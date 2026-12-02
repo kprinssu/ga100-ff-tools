@@ -20,6 +20,8 @@ REGS = [("DISABLE_GEN3_SPEED", 0x820250, 0x0),
         ("BOOT_GEN23_DISABLE", 0x82057C, 0x0),
         ("BOOT_GEN3_DISABLE", 0x820580, 0x0),
         ("PCIE_MAGIC_BITS_D", 0x820520, 0x00200000),
+        ("OPT_PCIE_LANE_DISABLE", 0x820394, None),
+        ("OPT_PCIE_LANE_DEFECTIVE", 0x8205E4, None),
         ("OPT_NVLINK_DISABLE", 0x820684, None),
         ("OPT_NVLINK_DEFECTIVE", 0x82068C, None),
         ("DSOV", 0x820084, None)]
@@ -43,6 +45,26 @@ def link(cfg, off):
     return "%s x%d" % (SPEEDS.get(v & 0xF, "?"), (v >> 4) & 0x3F)
 
 
+def speeds2(cfg, off):
+    """LnkCap2 Supported Link Speeds Vector as "Gen1-4" style text (None if absent)."""
+    v = (struct.unpack_from("<I", cfg, off)[0] >> 1) & 0x7F
+    gens = [i + 1 for i in range(7) if v >> i & 1]
+    return "Gen%s" % ",".join(map(str, gens)) if gens else None
+
+
+def width_note(regs, lnk):
+    """Why the link is narrower than x16: silicon (lane fuses) or board (AC caps)."""
+    vals = {n: v for n, _, v, _ in regs}
+    if vals.get("OPT_PCIE_LANE_DEFECTIVE"):
+        return "lanes fused DEFECTIVE in silicon: width cannot be fixed"
+    if vals.get("OPT_PCIE_LANE_DISABLE"):
+        return "lanes fused DISABLED"
+    sta = lnk.get("LnkSta") or ""
+    if sta and not sta.endswith("x16"):
+        return "lane fuses 0: narrow link is the board (TX AC-coupling caps, 2 per lane)"
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="Read-only GA100 PCIe/NVLink shadows")
     ap.add_argument("bdf")
@@ -62,12 +84,14 @@ def main():
         cfg = f.read(256)
     cap = pcie_cap(cfg)
     lnk = {"LnkCap": link(cfg, cap + 0x0C) if cap else None,
-           "LnkSta": link(cfg, cap + 0x12) if cap else None}
+           "LnkSta": link(cfg, cap + 0x12) if cap else None,
+           "LnkCap2": speeds2(cfg, cap + 0x2C) if cap else None}
+    note = width_note(regs, lnk)
     bad = [n for n, _, v, t in regs if t is not None and v != t]
     if lnk["LnkCap"] and not lnk["LnkCap"].startswith("16GT/s"):
         bad.append("LnkCap")
     if args.json:
-        print(json.dumps({"bdf": args.bdf, "link": lnk, "ok": not bad,
+        print(json.dumps({"bdf": args.bdf, "link": lnk, "ok": not bad, "width_note": note,
                           "registers": [{"name": n, "offset": "0x%06X" % o, "value": "0x%08X" % v,
                                          "target": None if t is None else "0x%08X" % t}
                                         for n, o, v, t in regs]}, indent=2))
@@ -78,6 +102,9 @@ def main():
         print("%-22s %s  (target 16GT/s x16)" % ("LnkCap", lnk["LnkCap"]))
         print("%-22s %s  (trained speed; Gen4 needs the driver/gpu-unlock retrain)" %
               ("LnkSta", lnk["LnkSta"]))
+        print("%-22s %s  (latched once per cold power-on)" % ("LnkCap2", lnk["LnkCap2"]))
+        if note:
+            print("width: %s" % note)
         print("PCIe fuses %s" % ("at target" if not bad else "NOT at target: " + ", ".join(bad)))
     return 1 if bad else 0
 

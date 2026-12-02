@@ -59,6 +59,39 @@ for _i in range(8):
     SHADOW["OPT_TPC_DISABLE_GPC%d" % _i] = 0x00820760 + 4 * _i
     SHADOW["STATUS_OPT_TPC_GPC%d" % _i] = 0x00820C38 + 4 * _i
 
+# Fuse-gate and boot-health registers (pure MMIO reads, report only). The
+# armed ("Goldilocks") state is all of: DSOV=0, CRC 0x55, EN_SW_OVERRIDE=1,
+# EN_PROGRAM=1, DIS_PROGRAM=0, SBFE=0, both PLMs open, DEBUGCTRL.RWL=0.
+# DSOV=0 with CRC!=0x55 (privilege 0xFFFFFEFE) is the near-miss glitch class.
+GATE = {
+    "EN_SW_OVERRIDE": 0x00820040,
+    "IFF_RECORD": 0x00820050,       # IFF window: start v & 0x1FF, last (v >> 16) & 0x1FF
+    "DEBUGCTRL": 0x00820060,        # bit 1 = RWL (RIR macro select); must be 0
+    "EN_PROGRAM": 0x00820078,
+    "DIS_PROGRAM": 0x0082007C,
+    "DSOV": 0x00820084,
+    "FUSEWDATA_PLM": 0x008200F4,
+    "FUSECTRL_PLM": 0x008200F8,
+    "FUSEOPT_PLM": 0x008200FC,      # general privilege mask ("PRIV_MASK")
+    "RESENSE_DISABLE": 0x00821058,
+    "SBFE": 0x00821108,
+    "GFW_BOOT": 0x00118234,         # 0x3FF = clean POST; 0x1 alone is not proof of a wedge
+}
+RWL_BIT = 1 << 1
+
+
+def gate_class(gate, crc):
+    """One-word summary of the fuse gate from the GATE reads."""
+    if gate["DSOV"] != 0:
+        return "closed (DSOV=1, stock)"
+    if crc != 0x55:
+        return "NEAR-MISS (DSOV=0 but CRC!=0x55): power-cycle out, not usable"
+    armed = (gate["EN_SW_OVERRIDE"] == 1 and gate["EN_PROGRAM"] == 1 and
+             gate["DIS_PROGRAM"] == 0 and gate["SBFE"] == 0 and
+             gate["FUSEWDATA_PLM"] == 0xFFFFFFFF and gate["FUSECTRL_PLM"] == 0xFFFFFFFF and
+             not gate["DEBUGCTRL"] & RWL_BIT)
+    return "ARMED" if armed else "goldilocks (DSOV=0, CRC 0x55), not armed yet"
+
 # Inferred FF option mapping from the blog: name -> (chain, lo_bit, hi_bit).
 # Chain bit-stream: block N occupies bits [16N, 16N+16), data bit k -> 16N+k.
 FF_OPTIONS = [
@@ -179,6 +212,9 @@ def main():
         # Shadow registers: always pure MMIO reads (no commands).
         shadow = {n: "0x%08X" % bar.rd(o) for n, o in SHADOW.items()}
         report["shadow"] = shadow
+        gate = {n: bar.rd(o) for n, o in GATE.items()}
+        report["gate"] = {n: "0x%08X" % v for n, v in gate.items()}
+        report["gate_state"] = gate_class(gate, crc)
 
         if not args.shadow_only:
             if not report["controller_idle"] or crc != 0x55:
@@ -219,9 +255,16 @@ def main():
     print("=== GA100 FF dump (READ-ONLY) ===")
     print("FUSECTRL=%s  CRC=%s  idle=%s" %
           (report["fusectrl"], report["crc_status"], report["controller_idle"]))
+    print("gate: %s  (DSOV=%s EFP=%s DFP=%s SBFE=%s PRIV=%s GFW_BOOT=%s)" % (
+        report["gate_state"], report["gate"]["DSOV"], report["gate"]["EN_PROGRAM"],
+        report["gate"]["DIS_PROGRAM"], report["gate"]["SBFE"], report["gate"]["FUSEOPT_PLM"],
+        report["gate"]["GFW_BOOT"]))
     if args.shadow_only:
         print("\n-- shadow option registers (pure MMIO, no fuse commands) --")
         for n, v in shadow.items():
+            print("  %-26s %s" % (n, v))
+        print("\n-- fuse gate (pure MMIO) --")
+        for n, v in report["gate"].items():
             print("  %-26s %s" % (n, v))
     else:
         print("\n-- raw FF rows %d-%d --" % (args.start, args.end))

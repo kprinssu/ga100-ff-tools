@@ -25,6 +25,17 @@ Supplied research (credit **xPatrik**, Discord), not public:
 - The `ff_burn.py` write protocol (IDLE, address, WDATA, CMD_WRITE, poll,
   read back) and its prerequisites.
 
+Community compilation (supplied, not public): the "Allspark" CMP 170HX -> A100
+guide, revisions 2026-11-18 to 2026-11-20. Used for: the armed-gate signature
+(DSOV, CRC, privilege mask) and the near-miss class, the re-sense/SBFE ordering
+and the EN_PROGRAM/DIS_PROGRAM confirm, the RIR two-layout (RWL) hazard, the IFF
+window register, the "no GPC with zero live TPCs" rule and the
+`STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)` terms,
+`GFW_BOOT` 0x1 semantics, the PCIe lane fuses and AC-coupling caps, the idle-power
+leakage tell, the reset table, and the reported burn stream summarised under
+Observations. Its values are research reports; the tools check against them but
+plan none that the sources above did not already prove.
+
 The PCIe values were then confirmed on three further dies with these scripts.
 Per-die rows and defect masks from any source are never reused as targets for
 another card: every card is planned from its own dump.

@@ -23,10 +23,10 @@ itself is outside this repository (see [Glitching](#glitching)).
 
 | Path | Writes to the GPU? | Purpose |
 |---|---|---|
-| `planner/ff_dump.py` | CMD_READ only | Read FF rows 222-487, decode records, rebuild chains, read option shadows. `--shadow-only` issues no fuse command. |
+| `planner/ff_dump.py` | CMD_READ only | Read FF rows 222-487, decode records, rebuild chains, read option shadows and the fuse-gate registers (armed / near-miss / closed). `--shadow-only` issues no fuse command. |
 | `planner/read_defects.py` | No (read-only map) | Defect masks, PES/ROP_L2 disables, software-override state, as JSON. |
 | `planner/ffcard.py` | No (offline) | Derive per-card plans; check a window dump before burning; verify after the cold boot. |
-| `planner/pcie_state.py` | No (read-only map) | PCIe Gen3/Gen4 and NVLink shadows, LnkCap/LnkSta, against their targets. |
+| `planner/pcie_state.py` | No (read-only map) | PCIe Gen3/Gen4 and NVLink shadows, lane disable/defective fuses, LnkCap/LnkCap2/LnkSta, against their targets. |
 | `arm/sw_override.py` | Volatile register | `EN_SW_OVERRIDE` (0x820040). Sticks only when DSOV=0 (glitched). |
 | `arm/open_wdata_plm.py` | Volatile register | Clears `WDATA_WR_SECURE` so `FUSEWDATA_PLM` opens. |
 | `arm/arm_sense_ctrl.py` | Volatile register | One SENSE_CTRL (FUSECTRL=3): EFP 0->1 with DSOV kept 0; `--clear-sbfe`. |
@@ -87,8 +87,10 @@ python3 planner/ffcard.py derive --card mycard \
 ```
 
 It refuses a dump with read errors, holes in the used rows, IFF-marked rows, rows
-that do not replay to the dump's chains, or a defects file missing a mask (an
-unknown mask is never taken as zero). Then it writes up to four plans, with rows
+that do not replay to the dump's chains, a defects file missing a mask (an
+unknown mask is never taken as zero), a target that leaves an enabled GPC with
+no live TPC (an illegal floorsweep), and any plan row inside the IFF window
+(`IFF_RECORD`, factory 0x01FB01E8 = rows 488-507) when the dump carries it. Then it writes up to four plans, with rows
 assigned in burn order from the first blank row:
 
 | Plan | Records | Change |
@@ -127,7 +129,10 @@ sudo install -m 0644 /tmp/mycard_plan_*.json /root/cmp170/burn/   # on the host
 
 Glitching is outside this repository (see [Glitching](#glitching)).
 After a Goldilocks glitch, CRC=0x55 and DSOV=0 but EFP=0, so the card cannot burn
-yet. In the window, as root:
+yet. The `gate:` line of `ff_dump.py` classifies the glitch: `goldilocks` is usable;
+`NEAR-MISS` (DSOV=0 but CRC not 0x55, privilege mask 0xFFFFFEFE) is a single
+atomic fault from too deep a dip and never arms: power-cycle out. Judge by DSOV,
+CRC and the privilege mask together, never by DSOV alone. In the window, as root:
 
 ```sh
 BDF=0000:01:00.0; C=/root/cmp170
@@ -141,7 +146,10 @@ python3 $C/arm/sw_override.py    --bdf $BDF --read-only
 python3 $C/arm/open_wdata_plm.py --bdf $BDF --read-only
 ```
 
-Only one SENSE_CTRL per window: `RESENSE_DISABLE` reads 1 afterwards.
+Only one SENSE_CTRL per window: `RESENSE_DISABLE` reads 1 afterwards. The
+re-sense re-latches SBFE to its fused value, which is why `--clear-sbfe` comes
+after it and not before. Re-check `EN_PROGRAM`=1 and `DIS_PROGRAM`=0 before the
+first write (`ffcard.py check` does; `ff_burn.py` checks EFP but not DIS_PROGRAM).
 
 ### 5. Window check
 
@@ -150,7 +158,10 @@ python3 $C/planner/ff_dump.py --bdf $BDF --out $C/planner/card-dump-window.json
 python3 $C/planner/ffcard.py check --dump $C/planner/card-dump-window.json $C/burn/mycard_plan_*.json
 ```
 
-It requires CRC 0x55 and idle, the baseline rows to hash to the plans'
+It requires CRC 0x55 and idle, the armed gate (DSOV=0, EN_SW_OVERRIDE=1,
+EN_PROGRAM=1, DIS_PROGRAM=0, SBFE=0, FUSEWDATA_PLM and FUSECTRL_PLM open,
+DEBUGCTRL.RWL=0; a dump without the gate registers is refused), no plan row in
+the IFF window, the baseline rows to hash to the plans'
 fingerprint (same card, nothing new written), every plan row blank or already
 holding its own record, burned records forming a prefix, and nothing written
 outside the plans. On success it prints the next record:
@@ -194,13 +205,23 @@ Stop rules:
 - `ffcard.py check` says STOP: do not burn. Recapture and re-derive.
 - Never power-cycle between sm_hbm records. An SM unlock without the matching
   PES/ROP_L2 records fails GSP boot.
+- `DEBUGCTRL.RWL` must stay 0. With RWL=1 the same FUSEWDATA word is decoded as
+  RIR records that rewrite absolute fuse bits (rows 0-7 hold DIS_PROGRAM and
+  DSOV); the reported historical bricks were all this class. `ff_burn.py` and
+  `ffcard.py check` both stop on RWL=1, and the blank-target-row guard means a
+  wrong-domain write burns nothing. Never set RWL on an 8 GB card.
 
 The windows can be split (for example noop; then sm_hbm; then pcie + nvlink)
-with a cold boot and `ffcard.py check` between them, or all done in one.
+with a cold boot and `ffcard.py check` between them, or all done in one. Whether a
+card re-glitches after a burn is card-dependent: some re-enter Goldilocks within
+a few tries, others got much harder after a single row. Plan to need only one
+window and do the whole set in it when you can.
 
 ### 7. Verify after a cold boot
 
-Power off at the wall for about 30 s and cold boot, with the stack still disabled:
+Power off at the wall (PSU off and unplugged, rails drained, about 30 s) and cold
+boot, with the stack still disabled. An OS reboot, FLR or SBR is not a cold
+boot: the glitched state, the FSP's LnkCap2 latch and XVE errors survive them.
 
 ```sh
 sudo setpci -s $BDF COMMAND=0x0002:0x0002
@@ -220,6 +241,16 @@ when the Gen3 gates read 0, `PCIE_MAGIC_BITS_D` reads 0x00200000 and LnkCap is
 
 `STATUS_OPT_TPC_GPC3/4` reading 0x1 while the fuse fields are 0 was seen on all
 three cards. It is runtime state, not a fuse, and can cost 4 SMs (128 -> 124).
+With `--defects`, `verify` splits it with
+`STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR)` and marks
+the bits no fuse term explains as likely RECONFIG (see Observations).
+
+`verify` also prints `GFW_BOOT` (0x118234) when it is not 0x3FF. 0x1 is FWSEC's
+marker for any failed secure-boot step, also seen on POSTed cards with live FB;
+it is a wedge only with the other symptoms (FB not trained, `LMR` 0, BAR errors).
+`pcie_state.py` also prints `OPT_PCIE_LANE_DISABLE`/`_DEFECTIVE` and LnkCap2. A
+narrow link with both lane fuses 0 is the board: the card ships with AC-coupling
+caps for about x4 (two per TX lane; x16 needs 32).
 
 ### 8. Driver bring-up
 
@@ -296,8 +327,12 @@ longer soak). Any error line, a size well under 80 GB, or an Xid is a fail. On
 one unlocked card it tested 75 GB per pass at about 1000 GB/s write / 600 GB/s
 check and passed 1329 iterations.
 
-All three passing (no Xid, full SM coverage, memtest PASS) is the bar for
-calling a card unlocked. A die that fails on one SM or memory partition is
+Also check idle power and per-GPC temperatures: a re-enabled card idling at 75 to
+89 W instead of about 37 to 40 W has a leaky re-enabled block (reported), and a
+marginal GPC runs hot.
+
+All three passing (no Xid, full SM coverage, memtest PASS) and a normal idle
+power are the bar for calling a card unlocked. A die that fails on one SM or memory partition is
 not repaired by these tools: disabling a unit again needs a new FF record
 (a human decision, planned from a fresh dump), and every record uses a
 fuse row for good.
@@ -338,9 +373,10 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 Synthetic dumps only: derive (field-only changes, no device-ID blocks, row
-allocation, `--skip-rows`, missing defect masks, unexpected PCIe blocks),
-check (resume point, another card, wrong word, stray write), verify, and the
-`pcie_state.py` config-space parser. No test opens a device.
+allocation, `--skip-rows`, missing defect masks, unexpected PCIe blocks, zero
+live TPCs, IFF window), check (resume point, another card, wrong word, stray
+write, gate not armed), verify (including the runtime TPC split), and the
+`pcie_state.py` config-space parser and width note. No test opens a device.
 
 ## Observations
 
@@ -359,6 +395,27 @@ Single-card observations, not guarantees:
   fields were 0; the driver may report 4 SMs fewer than the fuses allow.
 - Appending FF records consumes one-time-programmable rows; a later record can
   override a block, but nothing un-burns a row.
+
+Reported elsewhere (community guide, see [SOURCES.md](SOURCES.md)), not
+reproduced with these tools and not planned by them:
+
+- **GPC3/4 RECONFIG.** A published 8 GB -> A100 80 GB burn stream clears chain 1
+  block 26 to 0 as "GPC3+GPC4 RECONFIG" (SM 104 -> 108), which fits the
+  `STATUS_OPT_TPC_GPC3/4` = 0x1 runtime mask above. `derive`/`verify` print the
+  block when it is nonzero. Planning it is a human decision: it is outside the
+  field map and its bits are not mapped.
+- **A smaller PCIe set.** The same stream reaches Gen4 with three records: block 39
+  0x0782 -> 0x0582 (bit 9 only), block 47 0x0059 -> 0x0051 (bit 3 only, "Gen4
+  disable, MAGIC_BITS_D[25]") and block 49 0x00E4 -> 0x0024, leaving block 46.
+  It hints that bit 9 alone is the Gen3 gate. The tools keep the four-record set
+  proven on four dies.
+- **Other chain words.** The stream also burns NVDEC (chain 1 block 8, shared with
+  GPC_DISABLE), NVJPG (block 9), OFA + SYS_PIPE for MIG (block 23, shared with
+  NVLINK_DISABLE), SM speed throttles (chain 2 blocks 78/79) and DEVIDA. These
+  tools keep SYS_PIPE and the device ID unchanged and plan none of the others.
+- **SW-IFF.** The same records can be landed volatile through the IFF window
+  (`IFF_RECORD`/`IFF_SW_FUSING`) to test a plan before burning. These tools do
+  not implement it.
 
 ## Glitching
 

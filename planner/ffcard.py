@@ -17,6 +17,11 @@ writes no register and burns nothing; ff_burn.py stays the only write path.
   fingerprint  --dump DUMP
                Hash of the occupied rows, for checks without the baseline file.
 
+check also requires the armed fuse gate in the window dump (ff_dump.py "gate"):
+DSOV=0, EN_SW_OVERRIDE=1, EN_PROGRAM=1, DIS_PROGRAM=0, SBFE=0, both PLMs open,
+DEBUGCTRL.RWL=0. derive refuses a target that leaves an enabled GPC with no live
+TPC, and any plan row inside the IFF window (IFF_RECORD) when the dump has it.
+
 Never emits chain 2 blocks 37/38 (PCIe device ID). Every record may only change
 bits inside its target fields; any bit a record would SET is reported.
 Exit status: 0 OK, 1 check failed or input refused.
@@ -55,6 +60,38 @@ PCIE_REGISTERS = {"DISABLE_GEN3_SPEED 0x820250": "0x00000000",
 SHADOWED = ["OPT_GPC_DISABLE", "OPT_FBP_DISABLE", "OPT_FBPA_DISABLE", "OPT_FBIO_DISABLE"] + \
            ["OPT_TPC_DISABLE_GPC%d" % i for i in range(8)]
 PLAN_ORDER = ["0_noop", "sm_hbm", "pcie", "nvlink"]
+# Window gate (ff_dump.py "gate"): name -> (mask, wanted value). The armed state;
+# ff_burn.py re-checks most of these, but not DIS_PROGRAM or EN_SW_OVERRIDE.
+GATE_ARMED = {"DSOV": (0xFFFFFFFF, 0), "EN_SW_OVERRIDE": (0xFFFFFFFF, 1),
+              "EN_PROGRAM": (0xFFFFFFFF, 1), "DIS_PROGRAM": (0xFFFFFFFF, 0),
+              "SBFE": (0xFFFFFFFF, 0), "FUSEWDATA_PLM": (0xFFFFFFFF, 0xFFFFFFFF),
+              "FUSECTRL_PLM": (0xFFFFFFFF, 0xFFFFFFFF), "DEBUGCTRL": (0x2, 0)}
+# Reported GPC3/GPC4 RECONFIG word (community burn stream: C1/O26 -> 0, SM 104 -> 108).
+# Report only: not in the field map, never planned.
+RECONFIG_BLOCK = (1, 26)
+
+
+def iff_window(dump):
+    """(start, last) of the IFF window from the dump's IFF_RECORD, or None."""
+    v = dump.get("gate", {}).get("IFF_RECORD")
+    if v is None:
+        return None
+    v = int(v, 16)
+    return v & 0x1FF, (v >> 16) & 0x1FF
+
+
+def gate_problems(dump):
+    gate = dump.get("gate")
+    if not gate:
+        return ["dump has no fuse-gate registers: re-dump with the current ff_dump.py"]
+    out = []
+    for name, (mask, want) in GATE_ARMED.items():
+        if name not in gate:
+            out.append("gate register %s missing from the dump" % name)
+        elif int(gate[name], 16) & mask != want:
+            out.append("gate %s = %s (want 0x%X%s)" % (name, gate[name], want,
+                                                       " under mask 0x%X" % mask if mask != 0xFFFFFFFF else ""))
+    return out
 
 
 class Refused(Exception):
@@ -162,6 +199,16 @@ def load_defects(path):
     return regs
 
 
+def live_gpc_check(defects):
+    """Refuse targets that leave an enabled GPC with all of its TPCs disabled."""
+    gpc = defects["OPT_GPC_DEFECTIVE"]
+    bad = [i for i in range(8) if not (gpc >> i) & 1 and
+           defects["OPT_TPC_GPC%d_DEFECTIVE" % i] & 0xFF == 0xFF]
+    if bad:
+        raise Refused("target enables GPC %s with zero live TPCs (all TPCs defective); "
+                      "illegal floorsweep" % ", ".join(map(str, bad)))
+
+
 def derive(args):
     dump = load_json(args.dump)
     rows = load_rows(dump)
@@ -173,8 +220,13 @@ def derive(args):
         if listed != chains:
             raise Refused("rows do not replay to the dump's chains")
     defects = load_defects(args.defects)
+    live_gpc_check(defects)
     fp = fingerprint(rows, last)
     print("%s: rows %d-%d used, fingerprint %s" % (args.card, FF_START, last, fp))
+    rc = chains.get(RECONFIG_BLOCK[0], {}).get(RECONFIG_BLOCK[1])
+    if rc:
+        print("info: chain %d block %d = 0x%04X (reported GPC3/4 RECONFIG word; not planned)"
+              % (RECONFIG_BLOCK + (rc,)))
 
     plans = {}
     if "noop" in args.plans:
@@ -200,6 +252,7 @@ def derive(args):
 
     # Assign rows in burn order and check the merged result.
     row = last + 1 + args.skip_rows
+    iff = iff_window(dump)
     merged = {c: dict(bm) for c, bm in chains.items()}
     for key in PLAN_ORDER:
         plan = plans.get(key)
@@ -212,6 +265,8 @@ def derive(args):
         for r in plan["records"]:
             if row > FF_END:
                 raise Refused("out of blank rows")
+            if iff and iff[0] <= row <= iff[1]:
+                raise Refused("row %d is inside the IFF window %d-%d" % (row, iff[0], iff[1]))
             r["row"] = row
             row += 1
             merged.setdefault(r["chain"], {})[r["block"]] = int(r["new_data"], 16)
@@ -272,10 +327,13 @@ def compare(dump, plans, base):
                         % (FF_START, base["last_row"], fp, base["fingerprint"]))
         return rows, [], [], problems  # per-row comparison is meaningless on another card
     burned, pending, plan_rows = [], [], set()
+    iff = iff_window(dump)
     for path, plan in plans:
         for i, r in enumerate(plan["records"]):
             got, want = rows[r["row"]], int(r["encoded"], 16)
             plan_rows.add(r["row"])
+            if iff and iff[0] <= r["row"] <= iff[1]:
+                problems.append("row %d is inside the IFF window %d-%d" % (r["row"], iff[0], iff[1]))
             item = (os.path.basename(path), i, r["row"], r["encoded"])
             if got == want:
                 if pending:
@@ -293,7 +351,12 @@ def compare(dump, plans, base):
 
 def check(args):
     plans, base = load_plans(args.plans)
-    rows, burned, pending, problems = compare(load_json(args.dump), plans, base)
+    dump = load_json(args.dump)
+    rows, burned, pending, problems = compare(dump, plans, base)
+    problems += gate_problems(dump)
+    if dump.get("gate", {}).get("FUSEOPT_PLM") not in (None, "0xFFFFFFFF"):
+        print("note: FUSEOPT_PLM (privilege mask) = %s, armed cards report 0xFFFFFFFF"
+              % dump["gate"]["FUSEOPT_PLM"])
     print("baseline rows %d-%d: %s" % (FF_START, base["last_row"],
                                        "match" if not any("fingerprint" in p for p in problems) else "DIFFER"))
     print("burned %d, pending %d" % (len(burned), len(pending)))
@@ -345,6 +408,16 @@ def verify(args):
     if status:
         print("note: %s nonzero (runtime TPC mask, not a fuse; may cost SMs)" %
               ", ".join("%s=%s" % kv for kv in sorted(status.items())))
+        for line in tpc_residual(dump, load_json(args.defects) if args.defects else None):
+            print("  " + line)
+    rc = chains.get(RECONFIG_BLOCK[0], {}).get(RECONFIG_BLOCK[1])
+    if rc:
+        print("info: chain %d block %d = 0x%04X (reported GPC3/4 RECONFIG word; not planned)"
+              % (RECONFIG_BLOCK + (rc,)))
+    gfw = dump.get("gate", {}).get("GFW_BOOT")
+    if gfw is not None and int(gfw, 16) != 0x3FF:
+        print("note: GFW_BOOT = %s (0x3FF = clean POST). 0x1 alone is not proof of a wedge: "
+              "check that FB trained and BAR0/fuse reads respond" % gfw)
     for _, plan in plans:
         if plan.get("expect_registers"):
             print("PCIe registers are not in the dump: run pcie_state.py (targets %s)" %
@@ -355,6 +428,27 @@ def verify(args):
         print("FAIL: %s" % p)
     print("VERIFY %s" % ("FAIL" if problems else "PASS"))
     return 1 if problems else 0
+
+
+def tpc_residual(dump, defects):
+    """STATUS = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR):
+    the STATUS bits no fuse-side term explains are attributed to RECONFIG."""
+    if not defects:
+        return ["(pass --defects to split the runtime mask into its terms)"]
+    regs = {r["name"]: int(r["value"], 16) for r in defects["registers"]}
+    sh = dump.get("shadow", {})
+    out = []
+    for i in range(8):
+        st = sh.get("STATUS_OPT_TPC_GPC%d" % i)
+        dis = sh.get("OPT_TPC_DISABLE_GPC%d" % i)
+        if st is None or dis is None or not int(st, 16):
+            continue
+        known = int(dis, 16) | regs.get("OPT_TPC_GPC%d_DEFECTIVE" % i, 0) | \
+            regs.get("FUSE_CTRL_OPT_TPC_GPC%d" % i, 0)
+        rest = int(st, 16) & ~known
+        out.append("GPC%d STATUS %s: DISABLE|DEFECTIVE|CTRL_OPT 0x%X, unexplained 0x%X%s" % (
+            i, st, known, rest, " (likely RECONFIG)" if rest else ""))
+    return out
 
 
 def fingerprint_cmd(args):

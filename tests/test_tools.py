@@ -23,11 +23,18 @@ DEFECTS = {'OPT_FBIO_DEFECTIVE': 0xc03000, 'OPT_FBPA_DEFECTIVE': 0xc03000,
 DEFECTS['OPT_TPC_GPC6_DEFECTIVE'] = 0x08
 
 
-def dump(words):
-    """ff_dump.py-shaped JSON for rows 222-487 holding these words in order."""
+ARMED = {'DSOV': 0, 'EN_SW_OVERRIDE': 1, 'EN_PROGRAM': 1, 'DIS_PROGRAM': 0, 'SBFE': 0,
+         'FUSEWDATA_PLM': 0xffffffff, 'FUSECTRL_PLM': 0xffffffff, 'FUSEOPT_PLM': 0xffffffff,
+         'DEBUGCTRL': 0, 'IFF_RECORD': 0x01fb01e8, 'GFW_BOOT': 0x3ff}
+
+
+def dump(words, **gate):
+    """ff_dump.py-shaped JSON for rows 222-487 holding these words in order, gate armed."""
     rows = [{'row': 222 + i, 'raw': '0x%08X' % (words[i] if i < len(words) else 0)}
             for i in range(266)]
-    return {'crc_status': '0x55', 'controller_idle': True, 'read_errors': [], 'rows': rows}
+    g = dict(ARMED, **gate)
+    return {'crc_status': '0x55', 'controller_idle': True, 'read_errors': [], 'rows': rows,
+            'gate': {n: '0x%08X' % v for n, v in g.items()}}
 
 
 def stock_words():
@@ -133,6 +140,54 @@ class Cmp170Tests(unittest.TestCase):
         self.assertNotIn('t_plan_pcie.json', names)
         self.assertIn('t_plan_sm_hbm.json', names)
 
+    def test_check_stops_when_the_gate_is_not_armed(self):
+        plans = self.derive()
+        for gate, msg in [({'DIS_PROGRAM': 1}, 'gate DIS_PROGRAM'),
+                          ({'EN_SW_OVERRIDE': 0}, 'gate EN_SW_OVERRIDE'),
+                          ({'DEBUGCTRL': 0x2}, 'gate DEBUGCTRL'),
+                          ({'SBFE': 0x40000000}, 'gate SBFE')]:
+            rc, out = self.run_cli('check', '--dump', self.write('g.json', dump(stock_words(), **gate)), *plans)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(msg, out)
+        old = dump(stock_words())
+        del old['gate']
+        rc, out = self.run_cli('check', '--dump', self.write('old.json', old), *plans)
+        self.assertEqual(rc, 1)
+        self.assertIn('no fuse-gate registers', out)
+
+    def test_plan_rows_never_enter_the_iff_window(self):
+        self.write('stock.json', dump(stock_words(), IFF_RECORD=0x01fb0000 | (222 + len(STOCK) + 3)))
+        rc, out = self.run_cli('derive', '--card', 't', '--dump', self.dir/'stock.json',
+                               '--defects', self.dir/'defects.json', '--out-dir', self.dir/'plans')
+        self.assertEqual(rc, 1)
+        self.assertIn('inside the IFF window', out)
+
+    def test_enabled_gpc_with_no_live_tpc_is_refused(self):
+        DEFECTS['OPT_TPC_GPC2_DEFECTIVE'] = 0xff
+        self.addCleanup(DEFECTS.__setitem__, 'OPT_TPC_GPC2_DEFECTIVE', 0)
+        self.write('defects.json', {'registers': [{'name': n, 'value': '0x%08X' % v}
+                                                  for n, v in DEFECTS.items()]})
+        rc, out = self.run_cli('derive', '--card', 't', '--dump', self.dir/'stock.json',
+                               '--defects', self.dir/'defects.json', '--out-dir', self.dir/'plans')
+        self.assertEqual(rc, 1)
+        self.assertIn('zero live TPCs', out)
+        DEFECTS['OPT_GPC_DEFECTIVE'] = 0x04  # GPC2 kept disabled: legal
+        self.addCleanup(DEFECTS.__setitem__, 'OPT_GPC_DEFECTIVE', 0)
+        self.write('defects.json', {'registers': [{'name': n, 'value': '0x%08X' % v}
+                                                  for n, v in DEFECTS.items()]})
+        self.derive()
+
+    def test_verify_splits_the_runtime_tpc_mask(self):
+        plans = self.derive()
+        n = len(self.records(plans))
+        d = json.loads(Path(self.burned(n)).read_text())
+        d['shadow'] = {'OPT_TPC_DISABLE_GPC3': '0x00000000', 'STATUS_OPT_TPC_GPC3': '0x00000001'}
+        rc, out = self.run_cli('verify', '--dump', self.write('final.json', d),
+                               '--defects', self.dir/'defects.json', *plans)
+        self.assertEqual(rc, 0, out)
+        self.assertIn('GPC3 STATUS 0x00000001', out)
+        self.assertIn('likely RECONFIG', out)
+
     def test_pcie_state_reads_link_from_capability_list(self):
         cfg = bytearray(256)
         cfg[0x34], cfg[0x60], cfg[0x61], cfg[0x68] = 0x60, 0x01, 0x68, 0x10
@@ -141,6 +196,15 @@ class Cmp170Tests(unittest.TestCase):
         cap = ps.pcie_cap(bytes(cfg))
         self.assertEqual((ps.link(bytes(cfg), cap + 0x0c), ps.link(bytes(cfg), cap + 0x12)),
                          ('16GT/s x16', '5GT/s x16'))
+        struct.pack_into('<I', cfg, cap + 0x2c, 0xf << 1)
+        self.assertEqual(ps.speeds2(bytes(cfg), cap + 0x2c), 'Gen1,2,3,4')
+
+    def test_pcie_width_note_separates_silicon_from_board(self):
+        regs = [('OPT_PCIE_LANE_DISABLE', 0, 0, None), ('OPT_PCIE_LANE_DEFECTIVE', 0, 0, None)]
+        self.assertIn('board', ps.width_note(regs, {'LnkSta': '16GT/s x4'}))
+        self.assertIsNone(ps.width_note(regs, {'LnkSta': '16GT/s x16'}))
+        regs[1] = ('OPT_PCIE_LANE_DEFECTIVE', 0, 0xf0, None)
+        self.assertIn('silicon', ps.width_note(regs, {'LnkSta': '16GT/s x4'}))
 
 
 if __name__ == '__main__':
